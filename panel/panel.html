@@ -1,0 +1,84 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <title>Preflight Cache Analyzer</title>
+  <link rel="stylesheet" href="panel.css">
+</head>
+<body data-theme="default">
+
+<header class="toolbar">
+  <div class="toolbar-group">
+    <button id="clear" type="button" title="Discard everything recorded so far">Clear</button>
+    <label class="checkbox" title="Discard recorded preflights when the inspected page navigates">
+      <input type="checkbox" id="clear-on-navigate" checked>
+      Clear on navigate
+    </label>
+  </div>
+  <div class="toolbar-group grow">
+    <input type="search" id="filter" placeholder="Filter by URL, origin, method or header" aria-label="Filter preflights">
+  </div>
+  <div class="toolbar-group">
+    <label class="select" title="Access-Control-Max-Age is capped differently per engine">
+      Cap
+      <select id="browser" aria-label="Browser Max-Age cap">
+        <option value="chromium" selected>Chromium 7200s</option>
+        <option value="firefox">Firefox 86400s</option>
+        <option value="safari">Safari 600s</option>
+      </select>
+    </label>
+    <button id="export" type="button" title="Download the full analysis as JSON">Export JSON</button>
+  </div>
+</header>
+
+<section class="summary" id="summary" aria-live="polite">
+  <div class="stat"><span class="stat-value" id="stat-preflights">0</span><span class="stat-label">preflights</span></div>
+  <div class="stat"><span class="stat-value" id="stat-requests">0</span><span class="stat-label">cross-origin requests</span></div>
+  <div class="stat"><span class="stat-value" id="stat-ratio">0</span><span class="stat-label">preflights per request</span></div>
+  <div class="stat"><span class="stat-value" id="stat-median">0 ms</span><span class="stat-label">median preflight</span></div>
+  <div class="stat"><span class="stat-value" id="stat-p95">0 ms</span><span class="stat-label">p95 preflight</span></div>
+  <div class="stat emphasis"><span class="stat-value" id="stat-tax">0 ms</span><span class="stat-label">preflight tax</span></div>
+  <div class="stat"><span class="stat-value" id="stat-keys">0</span><span class="stat-label">distinct cache keys</span></div>
+</section>
+
+<main class="split">
+  <div class="pane pane-table">
+    <table id="table">
+      <thead>
+        <tr>
+          <th data-sort="startedAt" class="sort-asc" scope="col">Time</th>
+          <th data-sort="requestedMethod" scope="col">Method</th>
+          <th data-sort="url" scope="col">URL</th>
+          <th data-sort="origin" scope="col">Origin</th>
+          <th data-sort="status" scope="col">Status</th>
+          <th data-sort="maxAgeValue" scope="col">Max-Age</th>
+          <th data-sort="durationMs" scope="col">Duration</th>
+          <th data-sort="servedCount" scope="col">Served</th>
+        </tr>
+      </thead>
+      <tbody id="rows"></tbody>
+    </table>
+    <p class="empty" id="empty">
+      No preflights recorded yet. Reload the inspected page with DevTools open, or trigger a
+      cross-origin request that uses a non-safelisted method, header or Content-Type.
+    </p>
+  </div>
+
+  <div class="pane pane-detail" id="detail">
+    <p class="placeholder">Select a preflight to see its Access-Control headers and the requests it served.</p>
+  </div>
+</main>
+
+<section class="findings" id="findings"></section>
+
+<footer class="footer">
+  <span id="status-line">Idle.</span>
+  <span class="reference">Reference:
+    <a href="https://www.cross-origin.com/preflight-request-optimization-caching-strategies/" target="_blank" rel="noreferrer">preflight optimisation and caching strategies</a>
+  </span>
+</footer>
+
+<script src="../src/analyzer.js"></script>
+<script src="panel.js"></script>
+</body>
+</html>

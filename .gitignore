@@ -1,0 +1,24 @@
+# This project has no dependencies and no build step. Nothing below should ever
+# appear in a clone; the entries exist to catch accidents.
+node_modules/
+package-lock.json
+yarn.lock
+
+# Packed builds of the unpacked extension
+*.crx
+*.pem
+*.zip
+
+# Exported analyses
+preflight-analysis-*.json
+
+# Editor and OS noise
+.idea/
+.vscode/
+*.swp
+.DS_Store
+Thumbs.db
+
+# Logs
+*.log
+npm-debug.log*

@@ -1,0 +1,13 @@
+{
+  "manifest_version": 3,
+  "name": "Preflight Cache Analyzer",
+  "version": "1.0.0",
+  "description": "DevTools panel that surfaces every CORS preflight on the page, models the browser preflight cache, and flags redundant OPTIONS round trips.",
+  "minimum_chrome_version": "100",
+  "devtools_page": "devtools/devtools.html",
+  "permissions": [],
+  "host_permissions": [],
+  "content_security_policy": {
+    "extension_pages": "script-src 'self'; object-src 'self'"
+  }
+}
