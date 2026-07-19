@@ -181,9 +181,31 @@ The engine classifies each entry:
 - **Cross-origin request** — carries an `Origin` header whose value differs from the target
   origin. Same-origin traffic is skipped entirely.
 
-It then pairs each cross-origin request with the most recent preceding preflight for the same
-`(origin, URL, method)` — the browser's own lookup, minus the parts of the key a HAR cannot
-show. The pairing is what produces the "Served" column, and it is what lets the engine infer
+It then pairs each cross-origin request with the preflight whose cache entry the browser would
+have read it out of. Two rules decide it:
+
+- **Causal ordering.** A `startedDateTime` includes queueing, stalled and connection time, so a
+  request queued at T0 is routinely recorded as *starting* before the `OPTIONS` that caused it.
+  Comparing start times therefore drops real pairings. What the browser does guarantee is that
+  the actual request cannot have *finished* before its preflight finished, so the engine compares
+  end times (`startedAt + time`) and picks the latest-ending preflight that qualifies. Where a
+  recording carries no usable timings, HAR entry order stands in.
+- **The header set.** `(origin, URL, method)` is not the whole cache key. Each request's
+  preflight-triggering header set is reconstructed — every non-safelisted header name, plus
+  `content-type` when its media type is outside the simple three — and matched against the
+  preflight's `Access-Control-Request-Headers`. Under a header storm this is what stops a request
+  attaching to whichever preflight merely happened to be most recent.
+
+A preflight that did not return 2xx, or that was answered with a redirect, populated no cache
+entry and is excluded from pairing entirely.
+
+Where no candidate matches a request's header set, the request is still attributed to the
+latest-ending causally valid preflight rather than dropped — a dropped request understates the
+preflight tax, which is the worse error. Those attributions are flagged: `servedMatchExact` on
+the request, `servedApproxCount` on the preflight, `approxPairedRequestCount` in the metrics, and
+a `~` beside the count in the Served column.
+
+The pairing is what produces the "Served" column, and it is what lets the engine infer
 credentials mode: a preflight never carries credentials itself, so the mode is read off the
 requests it went on to serve (cookies present, or `request.cookies` populated). Where a
 preflight served nothing, the response's `Access-Control-Allow-Credentials` is used as a
@@ -467,7 +489,8 @@ Returns `{ generatedAt, options, metrics, preflights, requests, groups, findings
 object is JSON-serialisable; the panel's export writes a trimmed version of it.
 
 Also exported for reuse and testing: `isPreflightEntry`, `buildCacheKey`,
-`isSafelistedRequestHeader`, `originOf`, `median`, `percentile`, `MAX_AGE_CAPS`,
+`isSafelistedRequestHeader`, `isSafelistedContentType`, `triggerHeaderSet`, `originOf`,
+`median`, `percentile`, `MAX_AGE_CAPS`,
 `SAFELISTED_REQUEST_HEADERS`, `SAFELISTED_CONTENT_TYPES`, `SEVERITY_ORDER`, `LINKS`, `DEFAULTS`.
 
 ## Running the tests
@@ -476,7 +499,7 @@ Also exported for reuse and testing: `isPreflightEntry`, `buildCacheKey`,
 node tests/run-tests.js
 ```
 
-Node built-ins only — no framework, no dependencies. The suite feeds five HAR fixtures through
+Node built-ins only — no framework, no dependencies. The suite feeds six HAR fixtures through
 the engine and asserts the findings, the cache-key grouping and the metrics, plus unit coverage
 of origin parsing, key construction, percentiles and input validation. It exits `0` on success
 and `1` with a failure report otherwise.
@@ -490,6 +513,7 @@ The fixtures in `tests/fixtures/` are realistic recordings you can also read as 
 | `header-storm.har` | A conditional header splitting the cache, plus a slow gateway. |
 | `broken-preflight.har` | A 401 from auth middleware and a trailing-slash redirect. |
 | `max-age-extremes.har` | 86400, 0 and `24h` as `Max-Age` values, and a reflected origin with no `Vary`. |
+| `concurrent-burst.har` | Three identical concurrent JSON `POST`s behind one preflight, with the queueing-skewed timings a real browser records. Pins the causal pairing. |
 
 ## Permissions, and why there are none
 
@@ -543,9 +567,16 @@ preflight on a fresh connection legitimately looks slower than one that reused a
 and the first preflight to a host will often dominate the p95 for that reason. Read the duration
 column as an upper bound on server cost, not a measurement of it.
 
-**Pairing is a heuristic.** Requests are matched to the most recent preceding preflight for the
-same `(origin, URL, method)`. Highly concurrent traffic to one URL can attribute a request to
-the wrong preflight. The counts stay right; the individual attribution may not.
+**Pairing is exact where the recording allows it, approximate where it does not.** A request is
+attached to the latest-ending preflight that could causally have served it *and* whose header set
+matches. That is deterministic: the same recording always yields the same answer, and concurrent
+traffic to one URL no longer moves the counts around. It stops being exact in one case — when no
+preflight in the bucket matches the request's header set, which happens when the preflight that
+populated the entry was made before recording started, or was served from a cache the recording
+never saw. The request is then attributed on timing alone so the totals stay honest, and both the
+panel and the exported JSON say so. Where several identical preflights race each other, the count
+is right and the row it lands on is arbitrary but stable — they share one cache key, so it is the
+same entry either way.
 
 **It does not modify traffic.** No request is blocked, rewritten, replayed or injected. The
 extension is strictly an observer, and it makes no requests of its own — so there is no host to

@@ -196,7 +196,15 @@
       tr.appendChild(elem('td', 'num ' + ma.cls, ma.label));
 
       tr.appendChild(elem('td', 'num', fmtMs(pf.durationMs)));
-      tr.appendChild(elem('td', 'num ' + (pf.servedCount ? '' : 'warn'), pf.servedCount));
+      // A tilde marks a count that includes at least one request attributed on
+      // timing alone, because no preflight here matched its header set.
+      var servedCell = elem('td', 'num ' + (pf.servedCount ? '' : 'warn'),
+        pf.servedCount + (pf.servedApproxCount ? '~' : ''));
+      if (pf.servedApproxCount) {
+        servedCell.title = pf.servedApproxCount + ' of ' + pf.servedCount +
+          ' attributed approximately: no preflight for this endpoint matched the request’s header set.';
+      }
+      tr.appendChild(servedCell);
 
       tr.addEventListener('click', function () {
         selectedId = pf.id;
@@ -274,9 +282,16 @@
         if (!rq) return;
         ul.appendChild(elem('li', null,
           rq.method + ' ' + shortUrl(rq.url) + '  — ' + rq.status + ', ' + fmtMs(rq.durationMs) +
-          (rq.credentialed ? ', credentialed' : '')));
+          (rq.credentialed ? ', credentialed' : '') +
+          (rq.servedMatchExact ? '' : ', attributed approximately')));
       });
       el.detail.appendChild(ul);
+      if (pf.servedApproxCount) {
+        el.detail.appendChild(elem('p', 'muted',
+          pf.servedApproxCount + ' of these matched no preflight header set on this endpoint, so they are ' +
+          'attached to the last preflight that could causally have served them. The count is right; the ' +
+          'individual attribution is a best effort.'));
+      }
     }
 
     var related = result.findings.filter(function (f) {
@@ -401,6 +416,7 @@
           credentialsMode: p.credentialsMode,
           cacheKey: p.cacheKey,
           requestsServed: p.servedCount,
+          requestsServedApproximately: p.servedApproxCount,
           requestHeaders: p.requestHeaders,
           responseHeaders: p.responseHeaders
         };

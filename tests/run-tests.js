@@ -321,6 +321,229 @@ test('max-age-extremes: the cap is browser-dependent', () => {
 });
 
 /* ------------------------------------------------------------------ *
+ * Pairing: causal ordering and header-set matching
+ *
+ * These pin the behaviour that made the Served column vary run to run against
+ * a live browser. Every one of them fails against start-time pairing on an
+ * (origin, url, method) bucket.
+ * ------------------------------------------------------------------ */
+
+/** Minimal HAR entry builders, so the timing under test is the only thing on screen. */
+const H = (obj) => Object.entries(obj).map(([name, value]) => ({ name, value }));
+
+function preflightEntry({ startedDateTime, time = 100, url = 'https://api.example.com/v1/x',
+  method = 'POST', headers = 'x-token', status = 204, maxAge = '600',
+  origin = 'https://app.example.com', redirectURL = '' }) {
+  const req = { origin, 'access-control-request-method': method };
+  if (headers !== null) req['access-control-request-headers'] = headers;
+  const res = { 'access-control-allow-origin': origin, vary: 'Origin' };
+  if (maxAge !== null) res['access-control-max-age'] = maxAge;
+  return {
+    startedDateTime,
+    time,
+    request: { method: 'OPTIONS', url, headers: H(req), cookies: [] },
+    response: { status, statusText: '', headers: H(res), redirectURL, cookies: [] }
+  };
+}
+
+function requestEntry({ startedDateTime, time = 100, url = 'https://api.example.com/v1/x',
+  method = 'POST', headers = {}, status = 200, origin = 'https://app.example.com' }) {
+  return {
+    startedDateTime,
+    time,
+    request: { method, url, headers: H({ origin, ...headers }), cookies: [] },
+    response: { status, statusText: '', headers: [], redirectURL: '', cookies: [] }
+  };
+}
+
+test('a request whose recorded start precedes its preflight still pairs when it ends later', () => {
+  // The live-timing regression exactly: startedDateTime carries the queueing
+  // time, so the actual request looks like it began 20ms before the OPTIONS
+  // that caused it. What is never violated is that it *finished* afterwards.
+  const result = Analyzer.analyze([
+    preflightEntry({ startedDateTime: '2026-03-04T12:00:00.000Z', time: 120 }),
+    requestEntry({ startedDateTime: '2026-03-04T11:59:59.980Z', time: 200, headers: { 'x-token': 'a' } })
+  ]);
+
+  assert.strictEqual(result.metrics.pairedRequestCount, 1,
+    'pairing on start time drops this request entirely');
+  assert.strictEqual(result.requests[0].servedByPreflightId, 'pf-0');
+  assert.strictEqual(result.requests[0].servedMatchExact, true);
+});
+
+test('a preflight that ends after the request it might have served cannot have served it', () => {
+  // The same comparison in the other direction: the OPTIONS was still in flight
+  // when the request completed, so it cannot be the entry that released it.
+  const result = Analyzer.analyze([
+    preflightEntry({ startedDateTime: '2026-03-04T12:00:00.000Z', time: 5000 }),
+    requestEntry({ startedDateTime: '2026-03-04T12:00:00.100Z', time: 50, headers: { 'x-token': 'a' } })
+  ]);
+  assert.strictEqual(result.metrics.pairedRequestCount, 0);
+  assert.strictEqual(result.preflights[0].servedCount, 0);
+});
+
+test('concurrent-burst: three identical requests behind one preflight all pair', () => {
+  const result = Analyzer.analyze(loadFixture('concurrent-burst.har'));
+
+  assert.strictEqual(result.metrics.preflightCount, 1);
+  assert.strictEqual(result.metrics.corsRequestCount, 3);
+  assert.strictEqual(result.metrics.pairedRequestCount, 3,
+    'the whole point: 3 requests, 3 attributions, never 2');
+  assert.strictEqual(result.metrics.unpairedRequestCount, 0);
+  assert.strictEqual(result.metrics.approxPairedRequestCount, 0, 'all three match the header set exactly');
+  assert.strictEqual(result.preflights[0].servedCount, 3);
+  assert.strictEqual(result.preflights[0].servedApproxCount, 0);
+  assert.ok(result.requests.every((r) => r.servedMatchExact));
+  assert.deepStrictEqual(findingIds(result), []);
+});
+
+test('concurrent-burst: the served count does not depend on HAR entry order', () => {
+  const base = loadFixture('concurrent-burst.har').log.entries;
+  // Every permutation of the four entries must produce the same attribution.
+  const permutations = [];
+  (function permute(rest, acc) {
+    if (!rest.length) return permutations.push(acc);
+    rest.forEach((e, i) => permute(rest.filter((_, j) => j !== i), acc.concat([e])));
+  })(base, []);
+  assert.strictEqual(permutations.length, 24);
+
+  for (const entries of permutations) {
+    const result = Analyzer.analyze(entries);
+    assert.strictEqual(result.metrics.pairedRequestCount, 3,
+      'shuffling the recording must not change the answer');
+    assert.strictEqual(result.preflights[0].servedCount, 3);
+    assert.strictEqual(result.metrics.approxPairedRequestCount, 0);
+  }
+});
+
+test('a JSON POST pairs via the content-type trigger rule', () => {
+  // content-type is safelisted by *name*, so it is absent from
+  // nonSafelistedHeaders — but application/json is not a simple media type, so
+  // the preflight does list it. The two must still be matched to each other.
+  const result = Analyzer.analyze([
+    preflightEntry({ startedDateTime: '2026-03-04T12:00:00.000Z', headers: 'content-type' }),
+    requestEntry({
+      startedDateTime: '2026-03-04T12:00:00.200Z',
+      headers: { 'content-type': 'application/json' }
+    })
+  ]);
+  const rq = result.requests[0];
+  assert.deepStrictEqual(rq.nonSafelistedHeaders, [], 'content-type is safelisted by name');
+  assert.deepStrictEqual(rq.triggerHeaders, ['content-type'], 'but it does trigger the preflight');
+  assert.strictEqual(rq.servedByPreflightId, 'pf-0');
+  assert.strictEqual(rq.servedMatchExact, true, 'this must be an exact match, not a fallback');
+});
+
+test('a simple content-type is not a trigger header, parameters and case ignored', () => {
+  assert.deepStrictEqual(Analyzer.triggerHeaderSet({ 'content-type': 'text/plain; charset=utf-8' }), []);
+  assert.deepStrictEqual(Analyzer.triggerHeaderSet({ 'content-type': 'TEXT/PLAIN' }), []);
+  assert.deepStrictEqual(Analyzer.triggerHeaderSet({ 'content-type': ' multipart/form-data; boundary=xy ' }), []);
+  assert.deepStrictEqual(Analyzer.triggerHeaderSet({ 'content-type': 'application/x-www-form-urlencoded' }), []);
+  assert.deepStrictEqual(Analyzer.triggerHeaderSet({ 'content-type': 'application/json' }), ['content-type']);
+  assert.deepStrictEqual(Analyzer.triggerHeaderSet({ 'content-type': 'text/plain+json' }), ['content-type'],
+    'the media type must match exactly, not by prefix');
+  // Ambient and forbidden headers stay out; custom ones sort in.
+  assert.deepStrictEqual(
+    Analyzer.triggerHeaderSet({
+      origin: 'https://app.example.com', cookie: 'a=1', 'user-agent': 'x',
+      accept: '*/*', 'x-zulu': '1', authorization: 'Bearer x', 'content-type': 'application/json'
+    }),
+    ['authorization', 'content-type', 'x-zulu']
+  );
+});
+
+test('a text/plain POST that does pair is marked exact against an empty header set', () => {
+  const result = Analyzer.analyze([
+    preflightEntry({ startedDateTime: '2026-03-04T12:00:00.000Z', method: 'PATCH', headers: null }),
+    requestEntry({
+      startedDateTime: '2026-03-04T12:00:00.200Z',
+      method: 'PATCH',
+      headers: { 'content-type': 'text/plain; charset=utf-8' }
+    })
+  ]);
+  // PATCH preflights on its method alone, so the header set on both sides is empty.
+  assert.deepStrictEqual(result.preflights[0].requestedHeaders, []);
+  assert.deepStrictEqual(result.requests[0].triggerHeaders, []);
+  assert.strictEqual(result.requests[0].servedMatchExact, true);
+});
+
+test('a header storm attaches each request to the preflight it actually matches', () => {
+  // Three preflights, three header sets, requests arriving in the opposite
+  // order. Picking "the most recent preceding preflight" gets all three wrong.
+  const entries = [
+    preflightEntry({ startedDateTime: '2026-03-04T12:00:00.000Z', time: 10, headers: 'x-a' }),
+    preflightEntry({ startedDateTime: '2026-03-04T12:00:01.000Z', time: 10, headers: 'x-b' }),
+    preflightEntry({ startedDateTime: '2026-03-04T12:00:02.000Z', time: 10, headers: 'x-c' }),
+    requestEntry({ startedDateTime: '2026-03-04T12:00:03.000Z', time: 10, headers: { 'x-c': '1' } }),
+    requestEntry({ startedDateTime: '2026-03-04T12:00:04.000Z', time: 10, headers: { 'x-b': '1' } }),
+    requestEntry({ startedDateTime: '2026-03-04T12:00:05.000Z', time: 10, headers: { 'x-a': '1' } })
+  ];
+  const result = Analyzer.analyze(entries);
+
+  const by = (h) => result.requests.find((r) => r.triggerHeaders[0] === h).servedByPreflightId;
+  assert.strictEqual(by('x-a'), 'pf-0', 'the x-a request belongs to the x-a preflight');
+  assert.strictEqual(by('x-b'), 'pf-1');
+  assert.strictEqual(by('x-c'), 'pf-2');
+  assert.strictEqual(result.metrics.approxPairedRequestCount, 0);
+  assert.ok(result.preflights.every((p) => p.servedCount === 1));
+});
+
+test('an unmatched header set falls back rather than dropping the request', () => {
+  // Nothing in the bucket carries x-ghost. Attributing it approximately keeps
+  // the preflight tax honest; dropping it would understate the cost.
+  const result = Analyzer.analyze([
+    preflightEntry({ startedDateTime: '2026-03-04T12:00:00.000Z', time: 10, headers: 'x-a' }),
+    preflightEntry({ startedDateTime: '2026-03-04T12:00:01.000Z', time: 10, headers: 'x-b' }),
+    requestEntry({ startedDateTime: '2026-03-04T12:00:02.000Z', time: 10, headers: { 'x-ghost': '1' } })
+  ]);
+
+  const rq = result.requests[0];
+  assert.strictEqual(rq.servedByPreflightId, 'pf-1', 'the latest-ending causally valid preflight');
+  assert.strictEqual(rq.servedMatchExact, false, 'and it must admit the attribution is approximate');
+  assert.strictEqual(result.metrics.pairedRequestCount, 1, 'still counted — pairing stays total');
+  assert.strictEqual(result.metrics.approxPairedRequestCount, 1);
+  assert.strictEqual(result.preflights[1].servedApproxCount, 1);
+});
+
+test('a non-2xx preflight populates no cache entry and serves nothing', () => {
+  const result = Analyzer.analyze([
+    preflightEntry({ startedDateTime: '2026-03-04T12:00:00.000Z', time: 10, status: 401 }),
+    requestEntry({ startedDateTime: '2026-03-04T12:00:01.000Z', time: 10, headers: { 'x-token': 'a' } })
+  ]);
+  assert.strictEqual(result.preflights[0].servedCount, 0, 'a 401 preflight never populates the cache');
+  assert.strictEqual(result.metrics.pairedRequestCount, 0);
+  assert.strictEqual(result.metrics.unpairedRequestCount, 1);
+  assert.strictEqual(result.requests[0].servedByPreflightId, null);
+  assert.ok(findingIds(result).includes('preflight-not-2xx'));
+});
+
+test('a redirected preflight serves nothing either, and a later good one takes over', () => {
+  const result = Analyzer.analyze([
+    preflightEntry({
+      startedDateTime: '2026-03-04T12:00:00.000Z', time: 10,
+      status: 301, redirectURL: 'https://api.example.com/v1/x/'
+    }),
+    preflightEntry({ startedDateTime: '2026-03-04T12:00:01.000Z', time: 10 }),
+    requestEntry({ startedDateTime: '2026-03-04T12:00:02.000Z', time: 10, headers: { 'x-token': 'a' } })
+  ]);
+  assert.strictEqual(result.preflights[0].servedCount, 0, 'redirects are not followed for preflights');
+  assert.strictEqual(result.preflights[1].servedCount, 1);
+  assert.strictEqual(result.requests[0].servedMatchExact, true);
+});
+
+test('entries without usable timings fall back to HAR order', () => {
+  // Fixtures and hand-written recordings often carry no startedDateTime at all.
+  // The causal test has nothing to compare, so index order must still pair them.
+  const strip = (e) => { const c = JSON.parse(JSON.stringify(e)); delete c.startedDateTime; delete c.time; return c; };
+  const result = Analyzer.analyze([
+    strip(preflightEntry({ startedDateTime: '2026-03-04T12:00:00.000Z' })),
+    strip(requestEntry({ startedDateTime: '2026-03-04T12:00:01.000Z', headers: { 'x-token': 'a' } }))
+  ]);
+  assert.strictEqual(result.metrics.pairedRequestCount, 1);
+  assert.strictEqual(result.requests[0].servedByPreflightId, 'pf-0');
+});
+
+/* ------------------------------------------------------------------ *
  * Cross-cutting guarantees
  * ------------------------------------------------------------------ */
 
@@ -329,7 +552,8 @@ const ALL_FIXTURES = [
   'no-max-age.har',
   'header-storm.har',
   'broken-preflight.har',
-  'max-age-extremes.har'
+  'max-age-extremes.har',
+  'concurrent-burst.har'
 ];
 
 test('every finding is well formed and carries a usable Learn more link', () => {

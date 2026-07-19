@@ -236,6 +236,17 @@
     return false;
   }
 
+  /**
+   * Content-Type is safelisted by *name* but only for three media types. The
+   * value is matched on its media type alone — parameters such as
+   * "; charset=utf-8" are part of neither the safelist test nor the cache key.
+   */
+  function isSafelistedContentType(value) {
+    if (value == null) return true;
+    var base = String(value).split(';')[0].trim().toLowerCase();
+    return SAFELISTED_CONTENT_TYPES.indexOf(base) !== -1;
+  }
+
   function median(values) {
     if (!values.length) return 0;
     var s = values.slice().sort(function (a, b) { return a - b; });
@@ -333,6 +344,9 @@
       credentialsModeInferred: true,
       served: [],
       servedCount: 0,
+      // How many of those were attributed by causal timing alone, because no
+      // preflight in the bucket matched the request's header set.
+      servedApproxCount: 0,
       cacheKey: null
     };
   }
@@ -360,10 +374,35 @@
       credentialed: requestIsCredentialed(reqHeaders, entry),
       contentType: reqHeaders['content-type'] || null,
       nonSafelistedHeaders: nonSafelisted,
+      triggerHeaders: triggerHeaderSet(reqHeaders),
       allRequestHeaders: reqHeaders,
       responseHeaders: pickAccessControl(headerMap(entry.response && entry.response.headers)),
-      servedByPreflightId: null
+      servedByPreflightId: null,
+      servedMatchExact: false
     };
+  }
+
+  /**
+   * The header set this request would have put in Access-Control-Request-Headers,
+   * and therefore the set the browser keyed its preflight cache lookup on.
+   *
+   * This is deliberately *not* nonSafelistedHeaders. That list is name-only, so
+   * it always drops Content-Type — yet a preflight does list content-type
+   * whenever the media type is outside the simple three. Comparing the two
+   * directly would fail to match every JSON POST ever recorded.
+   */
+  function triggerHeaderSet(reqHeaders) {
+    var names = [];
+    for (var n in reqHeaders) {
+      if (!Object.prototype.hasOwnProperty.call(reqHeaders, n)) continue;
+      if (isForbiddenOrAmbient(n)) continue;
+      if (!isSafelistedRequestHeader(n)) names.push(n.toLowerCase());
+    }
+    if (Object.prototype.hasOwnProperty.call(reqHeaders, 'content-type') &&
+      !isSafelistedContentType(reqHeaders['content-type'])) {
+      names.push('content-type');
+    }
+    return unique(names).sort();
   }
 
   /**
@@ -403,38 +442,110 @@
    * ------------------------------------------------------------------ */
 
   /**
-   * Attach each actual request to the most recent preceding preflight for the
-   * same (origin, URL, method). That is exactly the browser's own lookup order,
-   * minus the parts of the key we cannot observe from a HAR.
+   * Attach each actual request to the preflight whose cache entry the browser
+   * would have read it out of: the latest-*ending* successful preflight for the
+   * same (origin, URL, method) that the request could causally have used, and —
+   * where the recording allows it to be told apart — the one whose header set
+   * actually matches.
+   *
+   * Two things here are easy to get wrong and were both wrong before.
+   *
+   * Ordering is causal, not by start time. startedDateTime includes queueing,
+   * stalled and connection time, so a request queued at T0 can be recorded as
+   * starting *earlier* than the preflight it triggered at T0+e. Comparing starts
+   * then drops the pairing entirely. What the browser guarantees is narrower and
+   * exact: the actual request cannot finish before its preflight has finished.
+   *
+   * The header set is part of the key. (origin, URL, method) alone is not the
+   * cache key, so under a header storm a request would otherwise attach to
+   * whichever preflight happened to be most recent rather than to the one it
+   * matches.
    */
   function pairPreflightsWithRequests(preflights, requests) {
     var buckets = {};
     preflights.forEach(function (pf) {
+      // A preflight that did not succeed never populated the cache, so nothing
+      // can be served out of it. The one actual request it blocked usually never
+      // reaches the HAR at all, which is why this rarely costs a pairing.
+      if (!preflightSucceeded(pf)) return;
       var k = (pf.origin || 'null') + ' | ' + pf.url + ' | ' + pf.requestedMethod;
       (buckets[k] || (buckets[k] = [])).push(pf);
     });
     Object.keys(buckets).forEach(function (k) {
-      buckets[k].sort(function (a, b) { return orderOf(a) - orderOf(b); });
+      buckets[k].sort(compareByEnd);
     });
 
     requests.forEach(function (rq) {
       var k = (rq.origin || 'null') + ' | ' + rq.url + ' | ' + rq.method;
       var candidates = buckets[k];
       if (!candidates || !candidates.length) return;
-      var chosen = null;
+      // Candidates are in ascending end order, so the last qualifying one is the
+      // latest-ending — the entry the browser would have found warm.
+      var exact = null;
+      var fallback = null;
       for (var i = 0; i < candidates.length; i++) {
-        if (orderOf(candidates[i]) <= orderOf(rq)) chosen = candidates[i];
+        var pf = candidates[i];
+        if (!canServe(pf, rq)) continue;
+        fallback = pf;
+        if (sameHeaderSet(pf.requestedHeaders, rq.triggerHeaders)) exact = pf;
       }
+      var chosen = exact || fallback;
       if (!chosen) return;
       chosen.served.push(rq.id);
       chosen.servedCount++;
+      if (!exact) chosen.servedApproxCount++;
       rq.servedByPreflightId = chosen.id;
+      rq.servedMatchExact = !!exact;
     });
+  }
+
+  function preflightSucceeded(pf) {
+    if (!(pf.status >= 200 && pf.status < 300)) return false;
+    // Redirects are not followed for preflights, so one never caches either.
+    return !(pf.redirectURL && pf.redirectURL.length > 0);
   }
 
   /** Timestamps win when present; the HAR's own ordering is the tie-breaker. */
   function orderOf(item) {
     return isFinite(item.startedAt) ? item.startedAt : item.index;
+  }
+
+  /** When the entry stopped being in flight, or NaN when it cannot be known. */
+  function endOf(item) {
+    if (!isFinite(item.startedAt)) return NaN;
+    var d = typeof item.durationMs === 'number' && isFinite(item.durationMs) && item.durationMs > 0
+      ? item.durationMs : 0;
+    return item.startedAt + d;
+  }
+
+  /**
+   * The causal test. The browser cannot begin the actual request until the
+   * preflight has come back, so the preflight must also have *ended* no later
+   * than the request did. Without usable timings on both sides there is nothing
+   * to compare and the HAR's own ordering stands in, exactly as orderOf does.
+   */
+  function canServe(pf, rq) {
+    var a = endOf(pf);
+    var b = endOf(rq);
+    if (isFinite(a) && isFinite(b)) return a <= b;
+    return orderOf(pf) <= orderOf(rq);
+  }
+
+  /** Ascending by end time, with the HAR index as a deterministic tie-breaker. */
+  function compareByEnd(a, b) {
+    var ea = endOf(a);
+    var eb = endOf(b);
+    if (isFinite(ea) && isFinite(eb) && ea !== eb) return ea - eb;
+    return a.index - b.index;
+  }
+
+  /** Both lists are already sorted and de-duplicated by their normalisers. */
+  function sameHeaderSet(a, b) {
+    if (!isArray(a) || !isArray(b) || a.length !== b.length) return false;
+    for (var i = 0; i < a.length; i++) {
+      if (a[i] !== b[i]) return false;
+    }
+    return true;
   }
 
   /* ------------------------------------------------------------------ *
@@ -843,11 +954,19 @@
     var actualCount = requests.length;
     var preflightCount = preflights.length;
     var served = preflights.reduce(function (n, p) { return n + p.servedCount; }, 0);
+    var approx = preflights.reduce(function (n, p) { return n + p.servedApproxCount; }, 0);
 
     return {
       preflightCount: preflightCount,
       corsRequestCount: actualCount,
       pairedRequestCount: served,
+      /**
+       * Of the paired requests, how many were attached on causal timing alone
+       * because no candidate preflight's header set matched. Zero means every
+       * attribution below is exact; anything higher is the panel's cue to say so
+       * rather than present the Served column as certain.
+       */
+      approxPairedRequestCount: approx,
       unpairedRequestCount: actualCount - served,
       medianPreflightMs: round(med),
       p95PreflightMs: round(percentile(durations, 95)),
@@ -999,6 +1118,8 @@
     isPreflightEntry: isPreflightEntry,
     buildCacheKey: buildCacheKey,
     isSafelistedRequestHeader: isSafelistedRequestHeader,
+    isSafelistedContentType: isSafelistedContentType,
+    triggerHeaderSet: triggerHeaderSet,
     originOf: originOf,
     median: median,
     percentile: percentile,
