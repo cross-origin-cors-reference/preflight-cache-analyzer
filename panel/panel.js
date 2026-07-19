@@ -162,13 +162,18 @@
     document.getElementById('stat-keys').textContent = m ? m.distinctCacheKeys : 0;
   }
 
+  var EMPTY_DEFAULT = 'No preflights recorded yet. Reload the inspected page with DevTools open, or trigger a ' +
+    'cross-origin request that uses a non-safelisted method, header or Content-Type.';
+
   function renderTable() {
     var list = visiblePreflights();
     el.rows.textContent = '';
     el.empty.hidden = list.length > 0;
-    if (!list.length && entries.length && state.filter) {
-      text(el.empty, 'No preflight matches the current filter.');
-    }
+    // The message has to be recomputed every time: a filter that matched nothing
+    // must not leave its message behind once the filter is cleared again.
+    text(el.empty, !list.length && entries.length && state.filter
+      ? 'No preflight matches the current filter.'
+      : EMPTY_DEFAULT);
 
     list.forEach(function (pf) {
       var tr = document.createElement('tr');
@@ -226,6 +231,9 @@
     el.detail.textContent = '';
     var pf = result && result.preflights.filter(function (p) { return p.id === selectedId; })[0];
     if (!pf) {
+      // Drop the `detail` modifier again, otherwise the placeholder keeps the
+      // styling of a populated pane after Clear or after a navigation.
+      el.detail.className = 'pane pane-detail';
       el.detail.appendChild(elem('p', 'placeholder',
         'Select a preflight to see its Access-Control headers and the requests it served.'));
       return;
@@ -351,8 +359,7 @@
     entries = [];
     result = null;
     selectedId = null;
-    text(el.empty, 'No preflights recorded yet. Reload the inspected page with DevTools open, or trigger a ' +
-      'cross-origin request that uses a non-safelisted method, header or Content-Type.');
+    // renderTable() restores the default empty message on its own.
     reanalyze();
   }
 
